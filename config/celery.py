@@ -27,5 +27,5 @@ app.conf.beat_schedule = {
         'schedule': crontab(minute='30', hour='*'), # запуск задачи каждый час в середине часа
     },
 }
-app.conf.timezone = 'Europe/Moscow'
-app.conf.enable_utc = False
+#app.conf.timezone = 'Europe/Moscow'
+#app.conf.enable_utc = False
