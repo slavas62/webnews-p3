@@ -51,6 +51,7 @@ RUN /env/bin/pip install \
     gdal==$(gdal-config --version) \
     psycopg2-binary \
     Pillow \
+    pymorphy3 \
 #    numpy==1.26.4 \
 \
     uwsgi \

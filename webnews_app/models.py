@@ -66,3 +66,22 @@ class AlertsGeocode(models.Model):
         verbose_name = 'сервис геокодирования'
         verbose_name_plural = 'сервисы геокодирования'
         managed = True
+
+class StopWord(models.Model):
+    word = models.CharField(
+        max_length=100,
+        unique=True,
+        verbose_name="Стоп-слово"
+    )
+    is_active = models.BooleanField(
+        default=True,
+        verbose_name="Активно"
+    )
+
+    class Meta:
+        verbose_name = "Стоп-слово"
+        verbose_name_plural = "Стоп-слова"
+        ordering = ["word"]
+
+    def __str__(self):
+        return self.word
