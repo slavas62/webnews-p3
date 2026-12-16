@@ -1,0 +1,159 @@
+{% extends "gis/openlayers.html" %}
+
+{% block base_layer %}
+// 1. Регистрируем проекцию Яндекс Карт (EPSG:3395) и прямой пересчет из EPSG:3857
+var yandexExtent = [-20037508.342789244, -20037508.342789244, 20037508.342789244, 20037508.342789244];
+var yandexProj = new ol.proj.Projection({
+    code: 'EPSG:3395',
+    units: 'm',
+    extent: yandexExtent
+});
+ol.proj.addProjection(yandexProj);
+
+function from3857to3395(coord) {
+    var r = 6378137.0;
+    var e = 0.0818191908426215;
+    var lat = 2 * Math.atan(Math.exp(coord[1] / r)) - Math.PI / 2;
+    var esin = e * Math.sin(lat);
+    var y = r * Math.log(Math.tan(Math.PI / 4 + lat / 2) * Math.pow((1 - esin) / (1 + esin), e / 2));
+    return [coord[0], y];
+}
+
+function from3395to3857(coord) {
+    var r = 6378137.0;
+    var e = 0.0818191908426215;
+    var ts = Math.exp(-coord[1] / r);
+    var lat = Math.PI / 2 - 2 * Math.atan(ts);
+    for (var i = 0; i < 10; i++) {
+        var esin = e * Math.sin(lat);
+        var dlat = Math.PI / 2 - 2 * Math.atan(ts * Math.pow((1 - esin) / (1 + esin), e / 2)) - lat;
+        lat += dlat;
+        if (Math.abs(dlat) < 1e-10) break;
+    }
+    var y = r * Math.log(Math.tan(Math.PI / 4 + lat / 2));
+    return [coord[0], y];
+}
+
+ol.proj.addCoordinateTransforms('EPSG:3857', yandexProj, from3857to3395, from3395to3857);
+
+// 2. Источники карт (Google + Яндекс Схема и Спутник)
+var mapSources = {
+    'm': new ol.source.XYZ({
+        url: 'https://mts.google.com/vt?hl=ru&gl=ru&src=app&lyrs=m&x={x}&y={y}&z={z}',
+        attributions: '© Google Maps'
+    }),
+    'r': new ol.source.XYZ({
+        url: 'https://mts.google.com/vt?hl=ru&gl=ru&src=app&lyrs=t@132,r&x={x}&y={y}&z={z}',
+        attributions: '© Google Maps'
+    }),
+    's': new ol.source.XYZ({
+        url: 'https://mts.google.com/vt?hl=ru&gl=ru&src=app&lyrs=s&x={x}&y={y}&z={z}',
+        attributions: '© Google Satellite'
+    }),
+    'y': new ol.source.XYZ({
+        url: 'https://mts.google.com/vt?hl=ru&gl=ru&src=app&lyrs=y&x={x}&y={y}&z={z}',
+        attributions: '© Google Hybrid'
+    }),
+    'yandex_map': new ol.source.XYZ({
+        url: 'https://core-renderer-tiles.maps.yandex.net/tiles?l=map&x={x}&y={y}&z={z}&scale=1&lang=ru_RU',
+        projection: yandexProj,
+        attributions: '© Яндекс Карты'
+    }),
+    'yandex_sat': new ol.source.XYZ({
+        url: 'https://sat03.maps.yandex.net/tiles?l=sat&x={x}&y={y}&z={z}&scale=1&lang=ru_RU',
+        projection: yandexProj,
+        attributions: '© Яндекс Спутник'
+    })
+};
+
+var base_layer = new ol.layer.Tile({
+    source: mapSources['m']
+});
+
+window.addEventListener('load', function() {
+    setTimeout(function() {
+        var widget = window.geodjango_id_geom || window.geodjango_geom;
+
+        if (widget && widget.map) {
+            widget.map.getView().setZoom(10);
+
+            var customPointStyle = new ol.style.Style({
+                image: new ol.style.Circle({
+                    radius: 9,
+                    fill: new ol.style.Fill({
+                        color: 'rgba(220, 38, 38, 0.95)'
+                    }),
+                    stroke: new ol.style.Stroke({
+                        color: '#ffffff',
+                        width: 2.5
+                    })
+                })
+            });
+
+            var targetLayers = [];
+            if (widget.featureOverlay) {
+                targetLayers.push(widget.featureOverlay);
+            }
+            widget.map.getLayers().forEach(function(layer) {
+                if (layer instanceof ol.layer.Vector) {
+                    targetLayers.push(layer);
+                }
+            });
+
+            targetLayers.forEach(function(layer) {
+                layer.setStyle(customPointStyle);
+                var source = layer.getSource();
+                if (source) {
+                    source.getFeatures().forEach(function(feature) {
+                        feature.setStyle(customPointStyle);
+                    });
+                    source.on('addfeature', function(e) {
+                        e.feature.setStyle(customPointStyle);
+                    });
+                }
+            });
+
+            var mapContainer = widget.map.getTargetElement();
+            if (mapContainer) {
+                mapContainer.style.position = 'relative';
+
+                var switcher = document.createElement('div');
+                switcher.style.cssText = 'position:absolute; top:10px; right:10px; z-index:1000; background:#fff; border-radius:4px; box-shadow:0 1px 4px rgba(0,0,0,0.3); display:flex; flex-wrap:wrap; overflow:hidden; font-family:sans-serif; font-size:12px;';
+
+                var layersList = [
+                    { id: 'm',          label: 'Google' },
+                    { id: 'r',          label: 'Рельеф' },
+                    { id: 's',          label: 'Спутник' },
+                    { id: 'y',          label: 'Гибрид' },
+                    { id: 'yandex_map', label: 'Яндекс' },
+                    { id: 'yandex_sat', label: 'Спутник' }
+                ];
+
+                layersList.forEach(function(item, index) {
+                    var btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.textContent = item.label;
+                    btn.style.cssText = 'border:none; padding:6px 10px; cursor:pointer; background:' + (item.id === 'm' ? '#e5e7eb' : '#fff') + '; font-weight:' + (item.id === 'm' ? 'bold' : 'normal') + '; color:#111;';
+                    if (index > 0) {
+                        btn.style.borderLeft = '1px solid #d1d5db';
+                    }
+
+                    btn.addEventListener('click', function() {
+                        base_layer.setSource(mapSources[item.id]);
+                        Array.from(switcher.children).forEach(function(child) {
+                            child.style.background = '#fff';
+                            child.style.fontWeight = 'normal';
+                        });
+                        btn.style.background = '#e5e7eb';
+                        btn.style.fontWeight = 'bold';
+                    });
+
+                    switcher.appendChild(btn);
+                });
+
+                mapContainer.appendChild(switcher);
+            }
+        }
+    }, 300);
+});
+{% endblock %}

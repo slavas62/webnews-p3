@@ -10,6 +10,7 @@ from django.contrib.gis.geos import *
 class AlertsType(models.Model):
     name = models.CharField("тип оповещения", max_length=50)
     url = models.CharField("адрес", max_length=255, help_text='адрес источника оповещения')
+    active = models.BooleanField("активный", default=True, help_text='активность источника оповещения')
 
     def __str__(self):
         return self.name
