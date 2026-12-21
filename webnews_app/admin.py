@@ -79,7 +79,7 @@ class AlertsGeocode(admin.GISModelAdmin):
 
 @admin.register(StopWord)
 class StopWordAdmin(admin.ModelAdmin):
-    list_display = ("word", "is_active")
+    list_display = ("word", "city", "is_active",)
     list_editable = ("is_active",)
-    search_fields = ("word",)
+    search_fields = ("word", "city",)
     list_filter = ("is_active",)

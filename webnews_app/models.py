@@ -27,13 +27,14 @@ class AlertsType(models.Model):
 class Alerts(models.Model):
     tagid = models.CharField('номер', max_length=255)
     type = models.ForeignKey(AlertsType, verbose_name="тип", on_delete=models.CASCADE)
-    type_name = models.CharField('номер', max_length=64, default=False)
-    url = models.TextField('ссылка', null=True, blank=True, help_text='адрес источника')
+    type_name = models.CharField('событие', max_length=64, default=False)
+    url = models.URLField('ссылка', max_length=1024, null=True, blank=True, help_text='адрес источника')
+    url_search = models.URLField('запрос', max_length=1024, null=True, blank=True, help_text='поисковый запрос')
     date_pub = models.DateTimeField('дата публикации', null=True, blank=True)
     date_upd = models.DateTimeField('дата добавления', null=True, blank=True)
-    title = models.TextField("заголовок", null = True, blank = True)
-    content = models.TextField("краткое описание", null = True, blank = True)
-    autor = models.CharField("автор", max_length=50, null = True, blank = True)
+    title = models.TextField("заголовок", max_length=1024, null = True, blank = True)
+    content = models.TextField("краткое описание", max_length=1024, null = True, blank = True)
+    autor = models.CharField("автор", max_length=255, null = True, blank = True)
     geom = models.PointField(srid=4326, null=True, blank=True, verbose_name='координаты события')
 
     def __str__(self):
@@ -50,7 +51,7 @@ class Alerts(models.Model):
 
 class AlertsGeocode(models.Model):
     name = models.CharField("сервис геокодирования", max_length=50)
-    url = models.CharField("адрес", max_length=255, help_text='адрес сервиса геокодирования')
+    url = models.CharField("адрес", max_length=512, help_text='адрес сервиса геокодирования')
     key_name = models.CharField("название ключа", max_length=16, blank = True, help_text='название ключа доступа к сервису геокодирования')
     key_api = models.CharField("значение ключа", max_length=255, blank = True, help_text='ключ доступа к сервису геокодирования')
     par_name = models.CharField("параметр", max_length=64, blank = True, help_text='название параметра запроса с передаваемым контекстом для геокодирования')
@@ -69,15 +70,9 @@ class AlertsGeocode(models.Model):
         managed = True
 
 class StopWord(models.Model):
-    word = models.CharField(
-        max_length=100,
-        unique=True,
-        verbose_name="Стоп-слово"
-    )
-    is_active = models.BooleanField(
-        default=True,
-        verbose_name="Активно"
-    )
+    word = models.CharField(max_length=48, unique=True, verbose_name="Стоп-слово")
+    city = models.CharField(max_length=48, null=True, blank=True, verbose_name="Название", help_text='Ассоциированное название населенного пункта')
+    is_active = models.BooleanField(default=True, verbose_name="Активно")
 
     class Meta:
         verbose_name = "Стоп-слово"
