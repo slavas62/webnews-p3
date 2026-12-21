@@ -78,6 +78,12 @@ class AlertsDBLoader(DBLoader):
         self.load_stop_words()
         super().update()
 
+    def get_url_geocode(self):
+        for rec in AlertsGeocode.objects.all():
+            if rec.active:
+                return rec
+        return None
+
     def word_end_correct(self, name):
         """
         Приводит любое название (одно слово или словосочетание)
@@ -89,12 +95,6 @@ class AlertsDBLoader(DBLoader):
         words = name.split()
         normal_words = [self.morph.parse(word)[0].normal_form for word in words]
         return ' '.join(normal_words)
-
-    def get_url_geocode(self):
-        for rec in AlertsGeocode.objects.all():
-            if rec.active:
-                return rec
-        return None
 
     def is_valid_toponym(self, word: str) -> bool:
         """
