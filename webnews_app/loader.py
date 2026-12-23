@@ -22,6 +22,15 @@ import xml.etree.ElementTree as ET
 import pymorphy3
 import html
 
+from natasha import (
+    Segmenter,
+    MorphVocab,
+    NewsEmbedding,
+    NewsMorphTagger,
+    NewsNERTagger,
+    Doc,
+)
+
 
 class DBLoader(object):
 
@@ -57,11 +66,24 @@ class AlertsDBLoader(DBLoader):
 
     LOGGER_NAME = 'update.alerts.dbloader'
 
+    TYPE_PRIORITY = {
+        'locality': 1,
+        'place': 2,
+        'district': 3,
+        'region': 4,
+        'country': 5,
+    }
+
     def __init__(self):
         super().__init__()
         self.logger = logging.getLogger(self.LOGGER_NAME)
         self.logger.setLevel(logging.INFO)
         self.morph = pymorphy3.MorphAnalyzer()
+        self.segmenter = Segmenter()
+        self.morph_vocab = MorphVocab()
+        emb = NewsEmbedding()
+        self.morph_tagger = NewsMorphTagger(emb)
+        self.ner_tagger = NewsNERTagger(emb)
         self.stop_words_map = {}
         self.load_stop_words()
 
@@ -78,49 +100,82 @@ class AlertsDBLoader(DBLoader):
         self.load_stop_words()
         super().update()
 
+    def word_end_correct(self, name):
+        """
+        Приводит название (одно слово, словосочетание или название через дефис)
+        к начальной форме с приоритетом тега топонима (Geox) и единственного числа.
+        """
+        if not name:
+            return ''
+
+        if not hasattr(self, "morph"):
+            self.morph = pymorphy3.MorphAnalyzer()
+
+        minor_words = {'на', 'в', 'во', 'и', 'у', 'по', 'над', 'под', 'при', 'о', 'об', 'с', 'со', 'за', 'из'}
+
+        def normalize_single_token(token: str) -> str:
+            parses = self.morph.parse(token)
+            geox_parse = next((p for p in parses if 'Geox' in p.tag), None)
+            if geox_parse and geox_parse.normal_form:
+                return geox_parse.normal_form
+            sing_parse = next((p for p in parses if 'sing' in p.tag), None)
+            if sing_parse and sing_parse.normal_form:
+                return sing_parse.normal_form
+            return parses[0].normal_form
+
+        words = name.split()
+        normal_words = []
+
+        for word in words:
+            if '-' in word:
+                parts = word.split('-')
+                if any(p.lower() in minor_words for p in parts[1:]):
+                    first_norm = normalize_single_token(parts[0])
+                    rest = '-'.join(p.lower() for p in parts[1:])
+                    normal_words.append(f"{first_norm}-{rest}")
+                else:
+                    normal_words.append(normalize_single_token(word))
+            else:
+                normal_words.append(normalize_single_token(word))
+
+        return ' '.join(normal_words)
+
     def get_url_geocode(self):
         for rec in AlertsGeocode.objects.all():
             if rec.active:
                 return rec
         return None
 
-    def word_end_correct(self, name):
-        """
-        Приводит любое название (одно слово или словосочетание)
-        к начальной форме (именительный падеж, единственное число).
-        """
-        if not hasattr(self, "morph"):
-            self.morph = pymorphy3.MorphAnalyzer()
-
-        words = name.split()
-        normal_words = [self.morph.parse(word)[0].normal_form for word in words]
-        return ' '.join(normal_words)
-
     def is_valid_toponym(self, word: str) -> bool:
         """
-        Проверяет, подходит ли слово на роль топонима:
-        - длиннее 2 символов;
-        - начинается с заглавной буквы;
-        - не написано целиком КАПСОМ (отсекает СВО, МВД, ФСБ, ТАСС и др.);
-        - не содержит латиницу (COVID, NATO, бренды) и цифры (Т-34, ФЗ-44).
+        Проверяет, подходит ли слово на роль топонима в запасном пословном проходе.
         """
         if len(word) <= 2 or not word[0].isupper() or word.isupper():
             return False
         if re.search(r'[a-zA-Z\d]', word):
             return False
+
+        parses = self.morph.parse(word)
+
+        if any('Geox' in p.tag for p in parses):
+            return True
+
+        primary_tag = parses[0].tag
+        if any(tag in primary_tag for tag in ('Name', 'Surn', 'Patr')):
+            return False
+
         return True
 
     def normalize_geo_phrase(self, toponym_raw: str, type_raw: str) -> str:
         """
-        Приводит топоним и тип объекта к естественному виду в именительном падеже:
-        - Если топоним прилагательное ('Воронежской', 'области') -> 'Воронежская область'
-        - Если топоним существительное ('Карелия', 'республике') -> 'республика Карелия'
+        Приводит топоним и тип объекта к естественному виду в именительном падеже.
         """
         type_parsed = self.morph.parse(type_raw)[0]
         type_nom = type_parsed.inflect({'nomn'})
         type_result = type_nom.word if type_nom else self.word_end_correct(type_raw)
 
-        toponym_parsed = self.morph.parse(toponym_raw)[0]
+        parses = self.morph.parse(toponym_raw)
+        toponym_parsed = next((p for p in parses if 'Geox' in p.tag), parses[0])
 
         if 'ADJF' in toponym_parsed.tag and type_nom:
             grammemes = {'nomn', type_nom.tag.number}
@@ -137,16 +192,16 @@ class AlertsDBLoader(DBLoader):
 
     def format_toponym_case(self, text: str) -> str:
         """
-        Приводит топоним к красивому регистру:
-        - Первая буква всей строки всегда заглавная ('Республика Карелия').
-        - Части составных названий и слов через дефис пишутся с заглавной,
-          кроме предлогов/союзов ('Ростов-на-Дону', 'Санкт-Петербург', 'Нижний Новгород').
+        Приводит топоним к аккуратному регистру с учётом предлогов и слов-типов.
         """
         if not text:
             return ''
 
         minor_words = {'на', 'в', 'во', 'и', 'у', 'по', 'над', 'под', 'при', 'о', 'об', 'с', 'со', 'за', 'из'}
-        geo_types = {'округ', 'область', 'район', 'край', 'республика', 'остров', 'острова', 'штат'}
+        geo_types = {
+            'округ', 'область', 'район', 'край', 'республика', 'остров', 'острова', 'штат', 'провинция',
+            'город', 'село', 'деревня', 'посёлок', 'поселок', 'станица', 'хутор', 'пгт', 'ГЭС'
+        }
 
         words = text.split()
         formatted_words = []
@@ -167,47 +222,60 @@ class AlertsDBLoader(DBLoader):
 
         return ' '.join(formatted_words)
 
-    def coords_from_title(self, title):
-        point = 'POINT(37.6 55.7)'
-        search = ''
-        geocode_url = ''
-        if not title:
-            return GEOSGeometry(point), search, geocode_url
+    def extract_locations(self, text: str) -> list:
+        """
+        Извлекает географические сущности (LOC) через natasha и возвращает
+        пары (нормализованная_форма, исходная_форма_в_тексте).
+        """
+        if not text:
+            return []
 
-        rec = self.get_url_geocode()
-        if not rec:
-            self.logger.error(u'Активный сервис геокодирования не найден в БД')
-            return GEOSGeometry(point), search, geocode_url
-        url = rec.url
-        key = rec.key_name
-        api = rec.key_api
-        par = rec.par_name
-        crp = rec.crd_path.split(',')  # путь к координатам в возвращаемом JSON-е
+        clean_text = html.unescape(text)
+        clean_text = re.sub(r'<[^>]+>', ' ', clean_text)
+        clean_text = re.sub(r'\s+', ' ', clean_text).strip()
 
-        if key:
-            url = url + key + '=' + api + '&'  # добавляем в запрос геокодирования параметр ключа api
+        doc = Doc(clean_text)
+        doc.segment(self.segmenter)
+        doc.tag_morph(self.morph_tagger)
+        doc.tag_ner(self.ner_tagger)
 
-        # 1. Декодируем HTML-сущности, чистим теги и лишние символы, оставляя . ! ? для границ предложений
-        title = html.unescape(title)
-        title = re.sub(r'<[^>]+>', '', title)
-        title = re.sub(r'[\/,:;#%@*«»"\']+', '', title)
+        locations = []
+        seen = set()
 
-        # 2. Делим текст на отдельные предложения
-        sentences = re.split(r'[.!?]+', title)
+        for span in doc.spans:
+            if span.type != 'LOC':
+                continue
+            span.normalize(self.morph_vocab)
+            raw_loc = (span.text or '').strip()
+            norm_loc = (span.normal or raw_loc).strip()
+            key = (norm_loc.lower(), raw_loc.lower())
+            if norm_loc and key not in seen:
+                seen.add(key)
+                locations.append((norm_loc, raw_loc))
 
-        pathlen = len(crp) - 2
-        geo_types = {'округ', 'область', 'район', 'край', 'республика', 'остров', 'острова', 'штат'}
-        found_coords = False
+        return locations
 
-        # 3. Проходим по каждому предложению отдельно
+    def extract_fallback_candidates(self, text: str) -> list:
+        """
+        Запасной пословный сбор кандидатов (если natasha не выделила ни одной LOC).
+        """
+        clean_text = html.unescape(text)
+        clean_text = re.sub(r'<[^>]+>', '', clean_text)
+        clean_text = re.sub(r'[\/,:;#%@*«»"\']+', '', clean_text)
+
+        sentences = re.split(r'[.!?]+', clean_text)
+        geo_types = {
+            'округ', 'область', 'район', 'край', 'республика', 'остров', 'острова', 'штат', 'провинция',
+            'город', 'село', 'деревня', 'посёлок', 'поселок', 'станица', 'хутор', 'пгт', 'ГЭС'
+        }
+        candidates = []
+
         for sentence in sentences:
             words = sentence.strip().split()
             if len(words) <= 1:
                 continue
 
             skip_count = 0
-
-            # Начинаем со второго слова (индекс 1) В КАЖДОМ предложении
             for i in range(1, len(words)):
                 if skip_count > 0:
                     skip_count -= 1
@@ -221,7 +289,6 @@ class AlertsDBLoader(DBLoader):
                 if candidate in self.stop_words_map:
                     continue
 
-                # 1. Склеиваем названия из двух слов с заглавной буквы (например, Нижний Новгород)
                 has_second_word = False
                 if i + 1 < len(words):
                     next_raw = words[i + 1]
@@ -233,7 +300,6 @@ class AlertsDBLoader(DBLoader):
                             skip_count += 1
                             has_second_word = True
 
-                # 2. Добавляем тип географического объекта с согласованием
                 next_idx = i + 2 if has_second_word else i + 1
                 next_raw_type = words[next_idx] if next_idx < len(words) else ''
                 prev_raw_type = words[i - 1] if i - 1 >= 0 else ''
@@ -248,7 +314,6 @@ class AlertsDBLoader(DBLoader):
                         candidate = self.normalize_geo_phrase(word, next_raw_type)
                     word = f"{word} {next_raw_type}"
                     skip_count += 1
-
                 elif prev_norm_type in geo_types:
                     if has_second_word:
                         candidate = f"{prev_norm_type} {candidate}"
@@ -256,67 +321,172 @@ class AlertsDBLoader(DBLoader):
                         candidate = self.normalize_geo_phrase(word, prev_raw_type)
                     word = f"{prev_raw_type} {word}"
 
-                urlword = url + urllib.parse.urlencode({par: candidate.encode('utf-8')})
+                candidates.append((candidate, word))
 
+        return candidates
+
+    def is_exact_mapbox_match(self, feature: dict, candidate: str, raw_word: str) -> bool:
+        """
+        Проверяет ответ Mapbox Geocoding API v6:
+        1) feature_type входит в ('country', 'region', 'district', 'place', 'locality').
+        2) Название объекта полностью совпадает с кандидатом или исходной формой.
+        """
+        props = feature.get('properties', {})
+        feature_type = props.get('feature_type', '')
+
+        if feature_type not in self.TYPE_PRIORITY:
+            return False
+
+        names = [
+            props.get('name', ''),
+            props.get('name_preferred', ''),
+        ]
+
+        markers_re = (
+            r'\b(город|село|деревня|поселок|посёлок|станица|хутор|пгт|'
+            r'область|край|республика|округ|автономный|район|провинция|остров)\b'
+        )
+
+        def normalize_str(s: str, strip_markers: bool = False) -> str:
+            s = s.lower().replace('ё', 'е')
+            if strip_markers:
+                s = re.sub(markers_re, '', s)
+            return re.sub(r'\s+', ' ', s).strip()
+
+        cand_full = normalize_str(candidate, strip_markers=False)
+        cand_stripped = normalize_str(candidate, strip_markers=True)
+
+        raw_full = normalize_str(raw_word, strip_markers=False)
+        raw_stripped = normalize_str(raw_word, strip_markers=True)
+
+        for n in names:
+            if not n:
+                continue
+
+            found_full = normalize_str(n, strip_markers=False)
+
+            if feature_type in ('country', 'place', 'locality'):
+                if found_full in (cand_stripped, raw_stripped) and found_full != '':
+                    return True
+
+            elif feature_type in ('region', 'district'):
+                found_stripped = normalize_str(n, strip_markers=True)
+                if found_full in (cand_full, raw_full):
+                    return True
+                if found_stripped and found_stripped in (cand_stripped, raw_stripped):
+                    return True
+
+        return False
+
+    def request_mapbox(self, base_url: str, par_name: str, query_text: str):
+        """Выполняет запрос к Mapbox API v6 и возвращает (data, urlword)."""
+        urlword = base_url + urllib.parse.urlencode({par_name: query_text.encode('utf-8')})
+
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+
+            req = urllib.request.Request(
+                urlword,
+                headers={
+                    "User-Agent": "webnews_app/2.0 (slavas62@gmail.com)",
+                    "Connection": "close",
+                },
+            )
+
+            resp = None
+            for attempt in range(3):
                 try:
-                    ctx = ssl.create_default_context()
-                    ctx.check_hostname = False
-                    ctx.verify_mode = ssl.CERT_NONE
-
-                    req = urllib.request.Request(
-                        urlword,
-                        headers={
-                            "User-Agent": "webnews_app/2.0 (slavas62@gmail.com)",
-                            "Connection": "close"
-                        }
-                    )
-
-                    resp = None
-                    for attempt in range(3):
-                        try:
-                            with urllib.request.urlopen(req, context=ctx, timeout=10) as response:
-                                resp = response.read().decode("utf-8")
-                                break
-                        except (http.client.RemoteDisconnected, urllib.error.URLError, socket.timeout, TimeoutError) as e:
-                            print(f"Попытка {attempt + 1} не удалась: {e}")
-                            time.sleep(5)
-
-                    if resp:
-                        data = json.loads(resp)
-                    else:
-                        data = []
-                        print(f"Не удалось получить ответ от сервера для {urlword}")
-
-                    if data:
-                        n = 0
-                        while n < pathlen and len(data) > 0:
-                            if crp[n] == '0':
-                                data = data[0]
-                            else:
-                                data = data[crp[n]]
-                            n = n + 1
-
-                    if len(data) > 0:
-                        if crp[n] == crp[n + 1]:
-                            crd = data[crp[n]].split(' ')
-                            point = 'POINT(' + crd[0] + ' ' + crd[1] + ')'
-                        else:
-                            if crp[n] == '0' and crp[n + 1] == '1':
-                                point = 'POINT(' + str(data[0]) + ' ' + str(data[1]) + ')'
-                            else:
-                                point = 'POINT(' + str(data[crp[n]]) + ' ' + str(data[crp[n + 1]]) + ')'
-
-                        search = self.format_toponym_case(candidate)
-                        geocode_url = urlword
-                        print(GEOSGeometry(point))
-                        found_coords = True
+                    with urllib.request.urlopen(req, context=ctx, timeout=10) as response:
+                        resp = response.read().decode("utf-8")
                         break
+                except (http.client.RemoteDisconnected, urllib.error.URLError, socket.timeout, TimeoutError) as e:
+                    print(f"Попытка {attempt + 1} не удалась: {e}")
+                    time.sleep(5)
 
-                except urllib.error.HTTPError as err:
-                    self.logger.error(u'Ошибка геокодирования новости %s' % (err.code))
+            if resp:
+                return json.loads(resp), urlword
+            print(f"Не удалось получить ответ от сервера для {urlword}")
+        except urllib.error.HTTPError as err:
+            self.logger.error(u'Ошибка геокодирования новости %s' % (err.code))
 
-            if found_coords:
+        return {}, urlword
+
+    def coords_from_title(self, title):
+        point = 'POINT(37.6 55.7)'
+        search = ''
+        geocode_url = ''
+        if not title:
+            return GEOSGeometry(point), search, geocode_url
+
+        rec = self.get_url_geocode()
+        if not rec:
+            self.logger.error(u'Активный сервис геокодирования не найден в БД')
+            return GEOSGeometry(point), search, geocode_url
+
+        url = rec.url
+        key = rec.key_name
+        api = rec.key_api
+        par = rec.par_name
+
+        if key:
+            url = url + key + '=' + api + '&'
+
+        # 1. Основной поиск через natasha (LOC), запасной — пословный проход
+        candidate_pairs = self.extract_locations(title)
+        if not candidate_pairs:
+            candidate_pairs = self.extract_fallback_candidates(title)
+
+        best_rank = 999
+        best_result = None
+
+        for candidate, raw_word in candidate_pairs:
+            norm_check = self.word_end_correct(candidate)
+            if norm_check in self.stop_words_map:
+                continue
+
+            # Проверяем нормальную форму; если не дала совпадения и исходная отличается (например, на '-о'), пробуем её
+            queries = [candidate]
+            alt_lemma = self.word_end_correct(raw_word)
+            if alt_lemma and alt_lemma.lower() != candidate.lower():
+                queries.append(alt_lemma)
+
+            for q in queries:
+                data, urlword = self.request_mapbox(url, par, q)
+                features = data.get('features', []) if isinstance(data, dict) else []
+                matched_for_q = False
+
+                for feat in features:
+                    if not self.is_exact_mapbox_match(feat, q, raw_word):
+                        continue
+                    coords = feat.get('geometry', {}).get('coordinates', [])
+                    if len(coords) < 2:
+                        continue
+
+                    ftype = feat.get('properties', {}).get('feature_type', '')
+                    rank = self.TYPE_PRIORITY.get(ftype, 999)
+                    if rank < best_rank:
+                        official_name = feat.get('properties', {}).get('name') or q
+                        best_rank = rank
+                        best_result = (
+                            f'POINT({coords[0]} {coords[1]})',
+                            self.format_toponym_case(official_name),
+                            urlword,
+                        )
+                    matched_for_q = True
+                    break
+
+                if matched_for_q:
+                    break
+
+            # Если уже найден самый точный тип (locality), дальше не запрашиваем
+            if best_rank == 1:
                 break
+
+        if best_result:
+            point, search, geocode_url = best_result
+            print(GEOSGeometry(point))
 
         return GEOSGeometry(point), search, geocode_url
 
@@ -324,7 +494,7 @@ class AlertsDBLoader(DBLoader):
         """
         Запасной поиск: если реальный топоним не найден (был бы 'По умолчанию'),
         ищет в текстах стоп-слово с указанным городом (city) в модели StopWord
-        и возвращает (GEOSGeometry, search).
+        и возвращает (GEOSGeometry, search, geocode_url).
         """
         default_point = GEOSGeometry('POINT(37.6 55.7)')
         replacement_city = ''
@@ -341,14 +511,12 @@ class AlertsDBLoader(DBLoader):
             for i in range(len(words)):
                 norm_word = self.word_end_correct(words[i])
 
-                # 1. Проверяем фразу из 2 слов (например, "Владимир Путин")
                 if i + 1 < len(words):
                     two_words = f"{norm_word} {self.word_end_correct(words[i + 1])}"
                     if two_words in self.stop_words_map and self.stop_words_map[two_words]:
                         replacement_city = self.stop_words_map[two_words]
                         break
 
-                # 2. Проверяем одиночное слово (например, "СВО", "ВСУ", "Путин")
                 if norm_word in self.stop_words_map and self.stop_words_map[norm_word]:
                     replacement_city = self.stop_words_map[norm_word]
                     break
@@ -359,7 +527,6 @@ class AlertsDBLoader(DBLoader):
         if not replacement_city:
             return default_point, '', ''
 
-        # Геокодируем найденный город замены (добавляем слово в начало, чтобы coords_from_title не пропустил его как индекс 0)
         geocod, search, geocode_url = self.coords_from_title(f"Город {replacement_city}")
         if not search:
             search = self.format_toponym_case(replacement_city)
@@ -372,56 +539,39 @@ class AlertsDBLoader(DBLoader):
         if end < 0:
             end = newstr.find('" />')
 
-        urlsou = newstr[beg:end]  # url источника новости
+        urlsou = newstr[beg:end]
 
         default_point = GEOSGeometry('POINT(37.6 55.7)')
         raw_autor = child[6].text if len(child) > 6 and child[6].text else ''
         raw_title = html.unescape(child[1].text or '')
         raw_content = html.unescape(child[5].text if len(child) > 5 and child[5].text else '')
 
-        # 1. Ищем реальный топоним в заголовке, затем в кратком описании
         geocod, search, geocode_url = self.coords_from_title(raw_title)
         if raw_content and not search:
             geocod, search, geocode_url = self.coords_from_title(raw_content)
 
-        # 2. Если реальный топоним не найден — пробуем заменить по стоп-словам
         if not search:
             geocod, search, geocode_url = self.fallback_from_stopwords(raw_title, raw_content)
 
-        # 3. Если и по стоп-словам ничего не подошло — ставим 'По умолчанию'
         if not search:
             search = 'По умолчанию'
             geocod = default_point
             geocode_url = ''
 
         full_title = f'[{search}] - {raw_title}'
-        '''
+
         data = {
-            'tagid': (child[0].text or '')[:200],                        # Идентификационный номер тэга новости
-            'title': full_title[:200],                                   # Заголовок новости (защита от переполнения 200 символов)
-            'url': (urlsou or '')[:200],                                 # Ссылка на источник новости (защита от лимита URLField=200)
-            'url_search': urlword,                                       # Поисковый запрос
-            'date_pub': child[3].text,                                   # Дата публикации
-            'date_upd': timezone.now(),                                  # Текущая дата и время добавления в архив
-            'content': raw_content,                                      # Краткое содержание новости
-            'autor': raw_autor[:200],                                    # Автор новости
-            'type_name': (name or '')[:200],                             # Название новостного события
-            'type_id': newsid,                                           # Тип новостного события (ForeignKey ID)
-            'geom': geocod,                                              # Координаты события (GEOSGeometry)
-        }
-        '''
-        data = {
-            'tagid': child[0].text,                          # Идентификационный номер тэга новости
-            'title': full_title,                             # Заголовок новости
-            'url': urlsou,                                   # Ссылка на источник новости
-            'url_search': urllib.parse.unquote(geocode_url), # Поисковый запрос
-            'date_pub': child[3].text,                       # Дата публикации
-            'date_upd': timezone.now(),                      # Текущая дата и время добавления в архив
-            'content': raw_content,                          # Краткое содержание новости
-            'autor': raw_autor,                              # Автор новости
-            'type_name': name,                               # Название новостного события
-            'type_id': newsid,                               # Тип новостного события (ForeignKey ID)
-            'geom': geocod,                                  # Координаты события (GEOSGeometry)
+            'tagid': child[0].text,
+            'title': full_title,
+            'url': urlsou,
+            'url_search': geocode_url,
+            'date_pub': child[3].text,
+            'date_upd': timezone.now(),
+            'content': raw_content,
+            'autor': raw_autor,
+            'type_name': name,
+            'type_id': newsid,
+            'geom': geocod,
         }
 
         try:
@@ -432,6 +582,6 @@ class AlertsDBLoader(DBLoader):
             pass
 
         print('%s' % (full_title))
-        print('%s' % (urllib.parse.unquote(geocode_url)))
-
+        print('%s' % (geocode_url))
         return Alerts.objects.get_or_create(**data)
+

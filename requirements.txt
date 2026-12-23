@@ -5,6 +5,8 @@ celery
 flower
 redis
 zipp
+natasha
+pymorphy3
 django-celery-beat
 django-solo
 django-bootstrap4

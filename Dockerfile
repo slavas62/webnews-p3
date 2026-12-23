@@ -46,12 +46,16 @@ ADD docker ${work_dir}/docker
 RUN python3 -m venv /env
 
 # Альтернативно, можно установить зависимости напрямую:
+ENV PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=10
+
 RUN /env/bin/pip install \
     Django==5.2.* \
     gdal==$(gdal-config --version) \
     psycopg2-binary \
     Pillow \
     pymorphy3 \
+	natasha \
 #    numpy==1.26.4 \
 \
     uwsgi \
