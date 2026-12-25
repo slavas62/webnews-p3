@@ -56,7 +56,7 @@ RUN /env/bin/pip install \
     Pillow \
     pymorphy3 \
 	natasha \
-#    numpy==1.26.4 \
+    numpy==1.26.4 \
 \
     uwsgi \
     celery \
